@@ -137,7 +137,11 @@ Two wrinkles the measurement exposed, neither of them guessable from the code:
    and once as `usbv2-` (`platform-fd880000.usb-usb-0:1.3:1.0` and
    `platform-fd880000.usb-usbv2-0:1.3:1.0`, both symlinking to the same
    `ttyACM10`). A correlation pass must either normalize the alias away or
-   accept that one physical board yields two candidate paths.
+   accept that one physical board yields two candidate paths. The digit is
+   the device's own USB version, not a constant: a full-speed 1.x board
+   publishes `usbv1` instead (measured on hestia, a Roadrunner at
+   `platform-fd840000.usb-usbv1-0:1.4.2.1.1`), so the fold takes any
+   `usbv<N>`.
 2. **The mountpoint name is not the `by-path` name.** `ID_PATH_TAG` is the
    sanitized form: `.` and `:` both become `_`. So
    `platform-fd880000.usb-usb-0:1.3:1.0-scsi-0:0:0:0` on disk is
@@ -276,7 +280,7 @@ bench board; results recorded here so nobody has to re-derive them.
   fix is about *when* the `rmdir` runs and never about what it guards.
 - **The prefix normalization** — ✅ captured; see "Correlating a board across the
   BOOTSEL reboot" above for the measured pair and the two wrinkles it exposed
-  (the `usbv2` alias, and `ID_PATH_TAG`'s lossy `.`/`:` → `_` sanitization).
+  (the `usbv<N>` alias, and `ID_PATH_TAG`'s lossy `.`/`:` → `_` sanitization).
 
 ## Closed-loop implementation status
 

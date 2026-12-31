@@ -41,7 +41,10 @@ BOOTSEL_UNKNOWN_PATH_LEAF = "unknown"
 BOOTSEL_MOUNT_TIMEOUT = 15.0
 BOOTSEL_MOUNT_POLL = 0.25
 
-_USB_ALIAS = re.compile(r"-usbv2-")
+#: udev's revision alias, ``usbv<N>`` from the device's own USB version: a
+#: full-speed 1.x board publishes ``usbv1``, a 2.0 one ``usbv2``. Folding only
+#: ``usbv2`` once refused a Roadrunner as ambiguous mid-flash.
+_USB_ALIAS = re.compile(r"-usbv[0-9]+-")
 _SERIAL_INTERFACE = re.compile(r":[0-9]+\.[0-9]+(?:-port[0-9]+)?$")
 _ID_PATH_TAG_UNSAFE = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -63,7 +66,7 @@ def _normalize_serial_topology(name: str) -> str:
 def serial_topology_for(paths: Paths, port: str) -> str:
     """Resolve one confirmed tty to one controller-qualified USB topology.
 
-    A physical tty commonly has both ``usb`` and ``usbv2`` aliases. They are
+    A physical tty commonly has both ``usb`` and ``usbv<N>`` aliases. They are
     normalized and deduplicated before the uniqueness check. Distinct
     controller-qualified paths are refused: compact sysfs names such as
     ``1-3`` omit the controller and are not strong enough to authorize a write.

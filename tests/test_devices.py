@@ -515,6 +515,30 @@ def test_serial_topology_for_deduplicates_usb_and_usbv2_aliases(paths, monkeypat
     assert serial_topology_for(paths, "/dev/ttyACM0") == ("platform-fd880000.usb-usb-0:1.3")
 
 
+def test_serial_topology_for_deduplicates_a_usbv1_alias(paths, monkeypatch):
+    """udev names the revision alias from the device's own USB version, so a
+    full-speed 1.x board publishes ``usbv1``, not ``usbv2``. Measured on
+    hestia: a Roadrunner behind a hub, refused as ambiguous mid-flash."""
+    names = (
+        "platform-fd840000.usb-usb-0:1.4.2.1.1:1.0",
+        "platform-fd840000.usb-usbv1-0:1.4.2.1.1:1.0",
+    )
+    monkeypatch.setattr(os, "listdir", lambda _directory: names)
+    monkeypatch.setattr(os.path, "samefile", lambda _entry, _port: True)
+
+    assert serial_topology_for(paths, "/dev/ttyACM11") == "platform-fd840000.usb-usb-0:1.4.2.1.1"
+
+
+def test_mount_for_topology_matches_a_usbv1_mount(paths, tmp_path):
+    root = tmp_path / "bootsel_root"
+    mount = root / "BOOTSEL" / "by-path" / "platform-x_usb-usbv1-0_1_4_2_1_1_1_0-scsi-0_0_0_0"
+    mount.mkdir(parents=True)
+    (mount / "INFO_UF2.TXT").write_text("", encoding="utf-8")
+    rp_paths = dataclasses.replace(paths, bootsel_root=str(root))
+
+    assert mount_for_topology(rp_paths, "platform-x.usb-usb-0:1.4.2.1.1", timeout=0) == str(mount)
+
+
 def test_serial_topology_for_refuses_distinct_by_path_matches(paths, monkeypatch):
     names = (
         "platform-fd800000.usb-usb-0:1.3:1.0",

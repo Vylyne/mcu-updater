@@ -64,18 +64,27 @@ def ready(paths, settings, fake_root):
     return settings
 
 
+def _stage(cmd: list[str]) -> str:
+    """Which of flashtool's three operations an argv asks for."""
+    if "-r" in cmd:
+        return "jump"
+    return "probe" if "-s" in cmd else "write"
+
+
 def _script_run_streamed(monkeypatch, script: dict):
-    """`script` maps `(interface, "probe"|"write") -> (rc, lines)`. Anything
+    """`script` maps `(interface, "jump"|"probe"|"write") -> (rc, lines)`. Anything
     not named defaults to `(1, [])` - a timeout/non-answer on that interface
     for that stage, which is exactly the "wrong bus, try the next one" case
-    the interface-trial loop exists to handle."""
+    the interface-trial loop exists to handle. The jump is the exception and
+    defaults to success: flashtool sends one unacknowledged frame and exits 0
+    whether or not a board is there to hear it."""
     calls: list[list[str]] = []
 
     def fake(cmd, *, cwd=None, reporter=None, dry_run=False, fake_delay=0.0, cancel=None):
         calls.append(list(cmd))
         interface = cmd[cmd.index("-i") + 1]
-        stage = "probe" if "-s" in cmd else "write"
-        rc, lines = script.get((interface, stage), (1, []))
+        stage = _stage(cmd)
+        rc, lines = script.get((interface, stage), (0, []) if stage == "jump" else (1, []))
         if reporter is not None:
             for line in lines:
                 reporter("stdout", line)
@@ -181,27 +190,99 @@ def test_native_node_probe_mismatch_refuses_before_writing(paths, ready, fake_ro
     assert "-s" in calls[0]
 
 
-def test_a_native_node_refusal_says_the_probe_left_it_in_katapult(paths, ready, fake_root, monkeypatch):
-    """The path bug the USB side had is CAN-proof - `-i <iface> -u <uuid>`
-    addresses the board either way - but the *reboot* is not: `-s` shares
-    `-f`'s handshake and has no finish step, so refusing here leaves a native
-    node sitting in katapult. The message says so, same as the USB refusal."""
+def _a_node_running_klipper(monkeypatch, *, interface="can0", app_start="0x8004000"):
+    """One native node running its application, answering as flashtool's
+    `CanSocket.run` really makes it: `-r` and `-f` send the bootloader jump,
+    `-s` does not, and until the board has jumped nothing answers CONNECT."""
+    calls: list[list[str]] = []
+    in_katapult = False
+
+    def fake(cmd, *, cwd=None, reporter=None, dry_run=False, fake_delay=0.0, cancel=None):
+        nonlocal in_katapult
+        calls.append(list(cmd))
+        stage = _stage(cmd)
+        if stage != "probe" and cmd[cmd.index("-i") + 1] == interface:
+            in_katapult = True
+        if stage == "jump":
+            return 0
+        if cmd[cmd.index("-i") + 1] != interface or not in_katapult:
+            return 1
+        if reporter is not None:
+            reporter("stdout", f"Application Start: {app_start}")
+        return 0
+
+    monkeypatch.setattr(flash_mod, "run_streamed", fake)
+    return calls
+
+
+def test_a_native_node_running_klipper_is_jumped_before_the_probe(paths, ready, fake_root, monkeypatch):
+    """The 2026-12-30 hardware failure. Over CAN, `-s` does not reboot a
+    running application into katapult the way it does over USB, so probing an
+    OctopusMAXEZ running Klipper could only ever time out on CONNECT - while
+    `-f` by hand worked, because `-f` sends the jump."""
     ready_paths = _with_interfaces(paths, fake_root, ["can0"])
     _write_sidecar(paths, "board", "klipper", app_address=0x08004000)
-    _script_run_streamed(
+    calls = _a_node_running_klipper(monkeypatch)
+
+    flash_katapult_can(ready_paths, ready, "board", UUID, bridge=False)
+
+    assert [_stage(c) for c in calls] == ["jump", "probe", "write"]
+    assert all(c[c.index("-u") + 1] == UUID for c in calls)
+
+
+def test_a_failed_jump_moves_on_to_the_next_interface(paths, ready, fake_root, monkeypatch):
+    """A jump exits non-zero only when the interface itself is unusable, so
+    a probe there could not answer either."""
+    ready_paths = _with_interfaces(paths, fake_root, ["can0", "can1"])
+    _write_sidecar(paths, "board", "klipper", app_address=0x08004000)
+    calls = _script_run_streamed(
         monkeypatch,
         {
-            ("can0", "probe"): (
-                0,
-                [f"Requesting CAN bootloader for {UUID}...", "Application Start: 0x8000"],
-            )
+            ("can0", "jump"): (1, []),
+            ("can1", "probe"): (0, ["Application Start: 0x8004000"]),
+            ("can1", "write"): (0, ["Application Start: 0x8004000"]),
         },
     )
 
+    flash_katapult_can(ready_paths, ready, "board", UUID, bridge=False)
+
+    assert [(c[c.index("-i") + 1], _stage(c)) for c in calls] == [
+        ("can0", "jump"),
+        ("can1", "jump"),
+        ("can1", "probe"),
+        ("can1", "write"),
+    ]
+
+
+def test_a_node_not_known_to_be_native_is_never_jumped(paths, ready, fake_root, monkeypatch):
+    """`bridge` unknown (None): the target may be the adapter, and jumping that
+    takes the interface down before the write can use it."""
+    ready_paths = _with_interfaces(paths, fake_root, ["can0"])
+    _write_sidecar(paths, "board", "klipper", app_address=0x08004000)
+    calls = _a_node_running_klipper(monkeypatch)
+
+    flash_katapult_can(ready_paths, ready, "board", UUID)
+
+    assert [_stage(c) for c in calls] == ["probe", "write"]
+
+
+@pytest.mark.parametrize("app_start", ["0x8000", "unreadable"])
+def test_a_native_node_refusal_says_the_jump_left_it_in_katapult(
+    paths, ready, fake_root, monkeypatch, app_start
+):
+    """The path bug the USB side had is CAN-proof - `-i <iface> -u <uuid>`
+    addresses the board either way - but the *reboot* is not: neither the jump
+    nor `-s` has a finish step, so refusing here leaves a native node sitting
+    in katapult. The message says so, same as the USB refusal."""
+    ready_paths = _with_interfaces(paths, fake_root, ["can0"])
+    _write_sidecar(paths, "board", "klipper", app_address=0x08004000)
+    calls = _a_node_running_klipper(monkeypatch, app_start=app_start)
+
     with pytest.raises(OffsetMismatchError) as exc:
-        flash_katapult_can(ready_paths, ready, "board", UUID)
+        flash_katapult_can(ready_paths, ready, "board", UUID, bridge=False)
 
     assert "katapult now" in str(exc.value)
+    assert [_stage(c) for c in calls] == ["jump", "probe"], "nothing may be written after a refusal"
 
 
 def test_native_node_agreeing_addresses_proceed_to_write(paths, ready, fake_root, monkeypatch):
@@ -293,9 +374,8 @@ def test_a_known_bridge_skips_the_probe_entirely(paths, ready, fake_root, monkey
         bridge=True,
     )
 
-    # No -s anywhere: the probe never ran for a known bridge.
-    assert all("-s" not in c for c in calls)
-    assert len(calls) == 1
+    # Neither a jump nor a probe: jumping a bridge takes its interface down.
+    assert [_stage(c) for c in calls] == ["write"]
     # The post-write mismatch check still caught the real disagreement -
     # the one safety net a bridge target keeps.
     errors = [line for stream, line in events if stream == "error"]
@@ -325,11 +405,17 @@ def test_a_known_native_node_never_writes_after_every_probe_fails(paths, ready, 
     _write_sidecar(paths, "board", "klipper", app_address=0x08004000)
     calls = _script_run_streamed(monkeypatch, {("can1", "write"): (0, [])})
 
-    with pytest.raises(FlashError, match="Not attempting to write"):
+    with pytest.raises(FlashError, match="Not attempting to write") as exc:
         flash_katapult_can(ready_paths, ready, "board", UUID, bridge=False)
 
-    assert [call[call.index("-i") + 1] for call in calls] == ["can0", "can1"]
-    assert all("-s" in call for call in calls)
+    assert [(call[call.index("-i") + 1], _stage(call)) for call in calls] == [
+        ("can0", "jump"),
+        ("can0", "probe"),
+        ("can1", "jump"),
+        ("can1", "probe"),
+    ]
+    # It was asked to reboot and then did not answer: say where it may be.
+    assert "may be sitting in katapult" in str(exc.value)
 
 
 # --------------------------------------------------------------------------

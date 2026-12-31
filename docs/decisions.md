@@ -37,6 +37,14 @@ present (defaulting to `can0`); otherwise the updater retries every current CAN
 interface. The unified `flashtool` flasher handles both USB serial and CAN
 targets, and its `-f` operation performs the bootloader transition itself.
 
+**The pre-write offset check does not, over CAN.** flashtool's `-s` reboots a
+running board into katapult over USB but not over CAN, so a node Klipper says is
+native is sent `-r` before `-s`. The `-r` is not redundant with `-f`'s own jump:
+without it the check times out on any node running Klipper. A bridge gets
+neither, because jumping it takes down the interface the write needs, and a node
+that may be a bridge is probed but not jumped. Both are checked only after the
+write, from what `-f` reported.
+
 ### Do not enable the katapult deployer
 
 It overwrites the bootloader region and is linked against the *currently

@@ -64,10 +64,22 @@
       "replace": "            f\"attempting to write.\","
     },
     {
-      "_comment": "The CAN path is immune to the stale-path half of the bug - -i <iface> -u <uuid> addresses the board either way - but not to the reboot half: refusing there leaves a native node in katapult exactly as it does over USB.",
+      "_comment": "The CAN path is immune to the stale-path half of the bug - -i <iface> -u <uuid> addresses the board either way - but not to the reboot half: refusing there leaves a native node in katapult exactly as it does over USB, put there by the -r sent before the probe.",
       "name": "a CAN refusal says the probe left the node in katapult too",
       "find": "                        message + can_aftermath,\n                        type=mcu_type,\n                        uuid=uuid,",
       "replace": "                        message,\n                        type=mcu_type,\n                        uuid=uuid,"
+    },
+    {
+      "_comment": "The 2026-12-30 hardware failure. Over CAN flashtool sends the bootloader jump for -f and -r but not for -s, so a probe of a node running Klipper times out on CONNECT unless -r went first.",
+      "name": "a native CAN node is jumped into katapult before the probe",
+      "find": "        jump_first = bridge is False",
+      "replace": "        jump_first = False"
+    },
+    {
+      "_comment": "Unknown is not native. If the target turns out to be the USB-CAN adapter, the jump takes the interface down and leaves the write nothing to use.",
+      "name": "a CAN node that may be a bridge is never jumped",
+      "find": "        jump_first = bridge is False",
+      "replace": "        jump_first = not bridge"
     },
     {
       "_comment": "device_for defaults to the full SOURCES sweep, which includes Listen - a real serial-port pass per display family. Widening the re-resolve poll back to that runs it up to 30 times, at a bus that is mid-re-enumeration.",

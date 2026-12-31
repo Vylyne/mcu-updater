@@ -29,6 +29,12 @@ probe was called with is gone by the time ``-f`` runs, and the write dies with
 the board after a probe that moved it, and hands back the path it is reachable
 on *now*. Only the USB path has this problem: CAN addresses a board as
 ``-i <iface> -u <uuid>``, which survives the transition unchanged.
+
+CAN has the opposite problem, and it cost a flash too (2026-12-30): there the
+transition is *not* in the shared handshake. flashtool sends the bootloader
+jump for ``-f`` and ``-r`` only, so ``-s`` against a node running Klipper talks
+to a bootloader that is not running and times out on CONNECT.
+`flash_katapult_can` therefore sends ``-r`` before the probe.
 """
 
 from __future__ import annotations
@@ -277,9 +283,9 @@ def flash_katapult(
 #: pattern tolerates it rather than assuming ``0x08000000``-style padding.
 _APP_START_RE = re.compile(r"Application Start:\s*0x\s*([0-9A-Fa-f]+)")
 
-#: Katapult's own words when it finds a board running its application and has
-#: to reboot it into the bootloader first: ``f"Requesting {req_type} bootloader
-#: for {dev}..."`` (``USB``/``CAN``). ``-s`` has no finish step to jump it back,
+#: Katapult's own words when it finds a USB board running its application and
+#: has to reboot it into the bootloader first: ``f"Requesting USB bootloader
+#: for {dev}..."``. ``-s`` has no finish step to jump it back,
 #: so a probe that prints this leaves the board sitting in katapult - under a
 #: different by-id path than the one it was called with. See the module
 #: docstring; this is what makes the re-resolve below mandatory, not defensive.
@@ -500,19 +506,28 @@ def flash_katapult_can(
     gives a by-id board, in one step: whichever interface answers the probe
     is confirmed as both "the right bus" and "safe to write".
 
+    Unlike over USB, `-s` does not first reboot a running application into
+    katapult, so a known native node (`bridge is False`) is sent `-r` before
+    each probe. A node already in katapult ignores it.
+
     **Offset guard, bridge target.** A bare `-s` probe against a bridge's own
     uuid tries to speak the bootloader handshake directly to a device that
     isn't a CAN-bootloader node at all - it's the adapter providing the
     interface - and would not produce a useful handshake before the jump. So
     for a known bridge (`bridge is True`), or once the probe above has found
     no answer on any interface (which a bridge's own uuid never will), this
-    skips the pre-flight probe entirely and lets the real `-f` write - which
+    relies on no pre-flight probe and lets the real `-f` write - which
     *does* transparently jump a bridge and reflash it over USB - serve as the
     only interface-discovery attempt, relying solely on the post-write
     mismatch check (`_report_offset_mismatch`) for that target. This is a
     real, accepted reduction in safety margin for a bridge target specifically
     - not a gap for a native node, which keeps the full pre-write guard - and
     is recorded here and in `docs/decisions.md` rather than silently dropped.
+
+    **Unknown (`bridge is None`).** Probed but never sent `-r`: if it is the
+    adapter after all, the jump takes the interface down and leaves the write
+    nothing to use. So an unknown node still running its application does not
+    answer the probe either, and gets the bridge's post-write check only.
 
     Raises on any failure. Returns how the board was identified - a
     `discovery.spec.Confidence.reason`, or None when the sighting was a
@@ -568,7 +583,22 @@ def flash_katapult_can(
             probe_transcript.append(line)
             reporter(stream, line)
 
+        # `is False`, never `not bridge`: see "Unknown" in the docstring.
+        jump_first = bridge is False
         for candidate in interfaces:
+            if jump_first:
+                # flashtool waits out the reboot itself before it exits. Exit 0
+                # says only that the request was sent; the probe is the answer.
+                reporter("info", f"Requesting the bootloader on {uuid} via {candidate}...")
+                rc = run_streamed(
+                    [sys.executable, flashtool, "-i", candidate, "-u", uuid, "-r"],
+                    cwd=paths.home,
+                    reporter=reporter,
+                    dry_run=False,
+                    fake_delay=0.0,
+                )
+                if rc != 0:
+                    continue
             probe_transcript.clear()
             reporter("info", f"Probing {uuid} on {candidate} before writing...")
             rc = run_streamed(
@@ -582,17 +612,16 @@ def flash_katapult_can(
                 # Wrong bus, or nothing answered this uuid here - try the next
                 # interface rather than treating this as a real failure.
                 continue
-            # Same reboot the USB path accounts for: -s shares -f's handshake,
-            # which transitions a running application into the bootloader, and
-            # has no finish step to jump it back. Only the *path* problem is
-            # USB-only - `-i <iface> -u <uuid>` still addresses the board - but
-            # a refusal here leaves a native node in katapult just the same.
-            can_moved = bool(_BOOTLOADER_REQUEST_RE.search("\n".join(probe_transcript)))
+            # Same reboot the USB path accounts for, except that here the jump
+            # above is what caused it: neither it nor -s has a finish step to
+            # jump the board back. Only the *path* problem is USB-only -
+            # `-i <iface> -u <uuid>` still addresses the board - but a refusal
+            # here leaves a native node in katapult just the same.
             can_aftermath = (
                 f" Nothing was written, but asking cost a reboot: {uuid} is "
                 f"sitting in katapult now, not running {fw}. It will come back "
                 f"on the next flash, or on a power cycle."
-                if can_moved
+                if jump_first
                 else ""
             )
 
@@ -629,14 +658,18 @@ def flash_katapult_can(
                     )
             probed_interface = candidate
             break
-        # No interface answered the probe at all: either this is a bridge
-        # (whose uuid never answers a bare -s, see docstring) or the board is
-        # genuinely offline. Either way, fall through to the real write below
-        # and let it serve as the interface-discovery attempt instead.
+        # No interface answered the probe at all: a bridge (whose uuid never
+        # answers a bare -s, see docstring), an unknown node still running its
+        # application, or a board that is genuinely offline. Unless it is known
+        # to be native, fall through to the real write below and let it serve
+        # as the interface-discovery attempt instead.
         if probed_interface is None and bridge is False:
             raise FlashError(
                 f"flashtool.py's status check failed for known native CAN node "
-                f"{uuid} on every selected interface. Not attempting to write.",
+                f"{uuid} on every selected interface. Not attempting to write. "
+                f"The check asks a board to reboot into its bootloader first, so "
+                f"it may be sitting in katapult rather than running {fw}. It will "
+                f"come back on the next flash, or on a power cycle.",
                 type=mcu_type,
                 uuid=uuid,
             )
